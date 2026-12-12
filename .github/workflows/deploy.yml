@@ -1,0 +1,199 @@
+name: Deploy Cohesivity
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: cohesivity-deploy
+  cancel-in-progress: true
+
+env:
+  COH_API: https://cohesivity.ai
+  # 让 npx 的 “Ok to proceed? (y)” 确认自动通过
+  NPM_CONFIG_YES: "true"
+
+jobs:
+  deploy:
+    name: Build & Deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      # ---------------------------------------------------------------
+      # 1) 初始化：自动创建 tenant，生成 ./.cohesivity
+      # ---------------------------------------------------------------
+      - name: Init Cohesivity
+        run: |
+          set -euo pipefail
+
+          # stdin 给一个 y，防止 npx 在无 TTY 环境下卡住
+          yes | npx -y @cohesivity/init || npx -y @cohesivity/init
+
+          if [ ! -f .cohesivity ]; then
+            echo "::error::npx @cohesivity/init 未生成 .cohesivity"
+            exit 1
+          fi
+
+          chmod 600 .cohesivity
+          echo "tenant: $(grep -E '^tenant_id=' .cohesivity | cut -d'=' -f2- || echo unknown)"
+
+      # ---------------------------------------------------------------
+      # 2) 提取 key 并写入 GITHUB_ENV（后续步骤直接使用）
+      # ---------------------------------------------------------------
+      - name: Extract keys
+        run: |
+          set -euo pipefail
+
+          mgmt=$(grep '^coh_management_key=' .cohesivity | cut -d'=' -f2- | tr -d '\r')
+          app=$(grep '^coh_application_key=' .cohesivity | cut -d'=' -f2- | tr -d '\r')
+
+          if [ -z "$mgmt" ]; then
+            echo "::error::未能从 .cohesivity 解析 coh_management_key"
+            exit 1
+          fi
+
+          echo "::add-mask::$mgmt"
+          [ -n "$app" ] && echo "::add-mask::$app"
+
+          {
+            echo "COH_MANAGEMENT_KEY=$mgmt"
+            echo "COH_APPLICATION_KEY=$app"
+          } >> "$GITHUB_ENV"
+
+          echo "[COH_MANAGEMENT_KEY] ${mgmt:0:12}..."
+          echo "[COH_APPLICATION_KEY] ${app:0:12}..."
+
+      # ---------------------------------------------------------------
+      # 3) 激活 hosting（幂等）
+      # ---------------------------------------------------------------
+      - name: Provision railway-hosting
+        run: |
+          set -euo pipefail
+
+          resp=$(curl -sS --retry 3 --retry-delay 5 --max-time 120 \
+            -X POST "$COH_API/api/resources/railway-hosting" \
+            -H "Authorization: Bearer $COH_MANAGEMENT_KEY")
+
+          echo "$resp" | jq .
+          echo "$resp" | jq -e '.success == true' > /dev/null \
+            || { echo "::error::激活 railway-hosting 失败"; exit 1; }
+
+          echo "HOSTING_URL=$(echo "$resp" | jq -r '.deployment_url // empty')" >> "$GITHUB_ENV"
+
+      # ---------------------------------------------------------------
+      # 4) 部署（上传仓库文件，wait=ready）
+      # ---------------------------------------------------------------
+      - name: Deploy application
+        run: |
+          set -euo pipefail
+
+          args=()
+          count=0
+
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              .github/*|.cohesivity|.git*|*/node_modules/*|*/.git/*) continue ;;
+            esac
+            [ -f "$f" ] || continue
+            args+=(-F "files=@${f}")
+            echo "  + $f"
+            count=$((count + 1))
+          done < <(git ls-files -z)
+
+          [ "$count" -gt 0 ] || { echo "::error::没有可部署的文件"; exit 1; }
+          echo "共 $count 个文件，开始部署（最多等待 15 分钟）..."
+
+          curl -sS --max-time 900 --retry 1 --retry-delay 10 \
+            -X POST "$COH_API/api/railway/deploy?wait=ready" \
+            -H "Authorization: Bearer $COH_MANAGEMENT_KEY" \
+            "${args[@]}" -o /tmp/deploy.json
+
+          jq . /tmp/deploy.json
+          jq -e '.success == true' /tmp/deploy.json > /dev/null \
+            || { echo "::error::部署失败，见上方返回"; exit 1; }
+
+          URL=$(jq -r '.deployment_url // empty' /tmp/deploy.json)
+          [ -n "$URL" ] || { echo "::error::返回中没有 deployment_url"; exit 1; }
+
+          {
+            echo "DEPLOYMENT_URL=$URL"
+            echo "DEPLOYMENT_ID=$(jq -r '.deployment_id // empty' /tmp/deploy.json)"
+            echo "LOGS_URL=$(jq -r '.logs_url // empty' /tmp/deploy.json)"
+            echo "APP_STATE=$(jq -r '.application_state // .state // "unknown"' /tmp/deploy.json)"
+          } >> "$GITHUB_ENV"
+
+      # ---------------------------------------------------------------
+      # 5) 取认领链接 approval_url
+      # ---------------------------------------------------------------
+      - name: Get claim URL
+        run: |
+          set -euo pipefail
+
+          curl -sS --max-time 60 -X POST "$COH_API/api/claim/url" \
+            -H "Authorization: Bearer $COH_MANAGEMENT_KEY" -o /tmp/claim.json || true
+
+          jq . /tmp/claim.json 2>/dev/null || cat /tmp/claim.json
+
+          approval=$(jq -r '.approval_url // empty' /tmp/claim.json 2>/dev/null || true)
+          if [ -n "$approval" ]; then
+            echo "APPROVAL_URL=$approval" >> "$GITHUB_ENV"
+            echo "APPROVAL_EXPIRES=$(jq -r '.expires_at // empty' /tmp/claim.json)" >> "$GITHUB_ENV"
+          else
+            echo "::warning::未拿到 approval_url，见上方返回"
+          fi
+
+      # ---------------------------------------------------------------
+      # 6) 打印结果 + 绑定提示
+      # ---------------------------------------------------------------
+      - name: Print result
+        if: always()
+        run: |
+          {
+            echo "## Cohesivity 部署结果"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 状态 | \`${APP_STATE:-unknown}\` |"
+            echo "| Deployment ID | \`${DEPLOYMENT_ID:-n/a}\` |"
+            echo "| 日志 | ${LOGS_URL:-n/a} |"
+            echo ""
+            echo "### 1. 项目地址 (deployment_url)"
+            echo ""
+            if [ -n "${DEPLOYMENT_URL:-}" ]; then
+              echo "[${DEPLOYMENT_URL}](${DEPLOYMENT_URL})"
+            else
+              echo "（未生成）"
+            fi
+            echo ""
+            echo "### 2. 认领链接 (approval_url)"
+            echo ""
+            if [ -n "${APPROVAL_URL:-}" ]; then
+              echo "[${APPROVAL_URL}](${APPROVAL_URL})"
+              echo ""
+              echo "有效期：${APPROVAL_EXPIRES:-n/a}"
+              echo ""
+              echo "> **必须**在浏览器打开上面的 approval_url，登录并授权，把该环境绑定到自己的项目。"
+              echo "> 不绑定的话这里只是 **72 小时临时机**，到期后项目地址会失效（掉线）。"
+            else
+              echo "（未生成）"
+              echo ""
+              echo "> 未拿到认领链接时，当前环境仍是 72 小时临时机。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "=================================================="
+          echo "deployment_url : ${DEPLOYMENT_URL:-<none>}"
+          echo "approval_url   : ${APPROVAL_URL:-<none>}"
+          echo "=================================================="
+          echo "请在浏览器打开 approval_url 链接完成授权绑定项目，否则 72 小时后掉线。"
